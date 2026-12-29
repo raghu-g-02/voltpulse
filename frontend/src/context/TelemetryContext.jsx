@@ -1,7 +1,8 @@
 // src/context/TelemetryContext.jsx
-import React, { createContext, useContext, useState, useEffect, useRef } from "react";
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from "react";
 import { collection, doc, setDoc, query, orderBy, onSnapshot } from "firebase/firestore";
-import { db } from "../firebase";
+import { ref as rtdbRef, onValue } from "firebase/database";
+import { db, rtdb } from "../firebase";
 import { useAuth } from "./AuthContext";
 
 const FAULT_NAMES = {
@@ -57,11 +58,17 @@ const TelemetryContext = createContext(defaultContextValue);
 
 const rawApiBase = import.meta.env.VITE_API_BASE || "http://localhost:8000";
 const API_BASE = rawApiBase.replace(/\/$/, "");
+const LIVE_ESP32_CHASSIS = "MAT612089N1A23456";
+const LIVE_RTDB_PATH = `vehicles/${LIVE_ESP32_CHASSIS}/live`;
 
 export function TelemetryProvider({ children }) {
   const { userProfile, currentUser, userRole } = useAuth();
-  const isAdmin = userRole === "admin";
-  const userChassis = (userProfile?.chassisNumber || "MAT612089N1A23456").trim().toUpperCase();
+  const isAdmin = String(userRole || userProfile?.role || "").trim().toLowerCase() === "admin";
+  // Start live RTDB + WS streaming for EVERY logged-in non-admin owner account immediately
+  const isDriverReady = Boolean(currentUser && !isAdmin);
+  const userChassis = (userProfile?.chassisNumber || LIVE_ESP32_CHASSIS).trim().toUpperCase();
+  const ownerEmail = (currentUser?.email || userProfile?.email || "").trim();
+  const ownerName = (userProfile?.fullName || (ownerEmail ? ownerEmail.split("@")[0] : "Vehicle Owner")).trim();
 
   const [telemetry, setTelemetry] = useState(defaultContextValue.telemetry);
   const [agentResult, setAgentResult] = useState(null);
@@ -74,6 +81,14 @@ export function TelemetryProvider({ children }) {
   const [isSimulating, setIsSimulating] = useState(false);
   const [simulationCountdown, setSimulationCountdown] = useState(0);
   const countdownIntervalRef = useRef(null);
+  const simStartingUntilRef = useRef(0);
+  const isSimulatingRef = useRef(false);
+  const lastRtdbPushAtRef = useRef(0);
+  const diagnoseSeqRef = useRef(0);
+
+  useEffect(() => {
+    isSimulatingRef.current = isSimulating;
+  }, [isSimulating]);
 
   const [isVoiceMuted, setIsVoiceMuted] = useState(() => {
     try {
@@ -111,39 +126,39 @@ export function TelemetryProvider({ children }) {
     });
   };
 
-  const speakText = (text) => {
+  const speakText = useCallback((text) => {
     if (isAdmin || isVoiceMuted || typeof window === "undefined" || !window.speechSynthesis || !text) return;
     window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.rate = 1.0;
     utterance.pitch = 1.0;
     window.speechSynthesis.speak(utterance);
-  };
+  }, [isAdmin, isVoiceMuted]);
 
-  // Bind session to user's chassis
+  // Bind session to user's chassis with real logged-in Gmail
   useEffect(() => {
-    if (isAdmin || !userChassis || !userProfile?.email) return;
+    if (!isDriverReady || !userChassis || !ownerEmail) return;
 
     fetch(`${API_BASE}/api/session/bind`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        userId: userProfile.userId || "OWN-DEFAULT",
-        vehicleId: userProfile.vehicleId || "VEH-DEFAULT",
-        vehicleModel: userProfile.vehicleModel || "Nexon EV",
-        email: userProfile.email,
-        fullName: userProfile.fullName || "Vehicle Owner",
+        userId: userProfile?.userId || currentUser?.uid || "OWN-DEFAULT",
+        vehicleId: userProfile?.vehicleId || "VEH-LIVE",
+        vehicleModel: userProfile?.vehicleModel || "Nexon EV",
+        email: ownerEmail,
+        fullName: ownerName,
         chassisNumber: userChassis,
-        calibration: userProfile.calibration || null
+        calibration: userProfile?.calibration || null
       })
     })
       .then((res) => res.json())
       .catch((err) => console.error(`[Multi-Tenant Bind Error for ${userChassis}]:`, err));
-  }, [userProfile, isAdmin, userChassis]);
+  }, [userProfile, currentUser, isDriverReady, userChassis, ownerEmail, ownerName]);
 
   // Real-time Firestore sync for Fault History
   useEffect(() => {
-    if (!currentUser || isAdmin) return;
+    if (!isDriverReady) return;
     const incidentsRef = collection(db, "users", currentUser.uid, "fault_history");
     const q = query(incidentsRef, orderBy("timestampRaw", "desc"));
 
@@ -158,11 +173,11 @@ export function TelemetryProvider({ children }) {
     });
 
     return () => unsubscribe();
-  }, [currentUser, isAdmin]);
+  }, [currentUser, isDriverReady]);
 
   // Real-time Firestore sync for 60s Logs
   useEffect(() => {
-    if (!currentUser || isAdmin) return;
+    if (!isDriverReady) return;
     const logsRef = collection(db, "users", currentUser.uid, "telemetry_logs");
     const q = query(logsRef, orderBy("timestampRaw", "desc"));
 
@@ -177,11 +192,11 @@ export function TelemetryProvider({ children }) {
     });
 
     return () => unsubscribe();
-  }, [currentUser, isAdmin]);
+  }, [currentUser, isDriverReady]);
 
   // Continuous 60-Second Telemetry Logger
   useEffect(() => {
-    if (!currentUser || isAdmin || !userChassis) return;
+    if (!isDriverReady || !userChassis) return;
 
     const timer = setInterval(() => {
       const tel = latestTelemetryRef.current;
@@ -221,11 +236,11 @@ export function TelemetryProvider({ children }) {
     }, 60000);
 
     return () => clearInterval(timer);
-  }, [currentUser, isAdmin, userChassis]);
+  }, [currentUser, isDriverReady, userChassis]);
 
   // Fault Transition & Recovery State Logger
   useEffect(() => {
-    if (!agentResult || !currentUser || isAdmin || !userChassis) return;
+    if (!agentResult || !isDriverReady || !userChassis) return;
 
     const diagnosis = agentResult.diagnosis;
     if (!diagnosis) return;
@@ -330,7 +345,7 @@ export function TelemetryProvider({ children }) {
         console.error("Error logging state transition:", e)
       );
     }
-  }, [agentResult, currentUser, isAdmin, userChassis, faultHistory]);
+  }, [agentResult, currentUser, isDriverReady, userChassis, faultHistory]);
 
   const updateRollingHistory = (newTel) => {
     const timeStr = formatEVTime(new Date());
@@ -370,7 +385,7 @@ export function TelemetryProvider({ children }) {
         return;
       }
       if (lastSpokenSignatureRef.current !== null && lastSpokenSignatureRef.current !== "SAFE") {
-        speakText("System recovered. All powertrain parameters have normalized. It is now safe and fine to drive.");
+        speakText(script);
         lastSpokenSignatureRef.current = "SAFE";
         return;
       }
@@ -381,95 +396,212 @@ export function TelemetryProvider({ children }) {
       speakText(script);
       lastSpokenSignatureRef.current = currentSignature;
     }
-  }, [agentResult, isVoiceMuted, isAdmin]);
+  }, [agentResult, isVoiceMuted, isAdmin, speakText]);
 
-  // WebSocket Live Stream per Chassis
+  // Direct Real-Time Firebase RTDB Listener — streams live ESP32 data at full Firebase speed
   useEffect(() => {
-    if (isAdmin || !userChassis) return;
+    if (!isDriverReady) return;
+
+    let isCleanedUp = false;
+    lastRtdbPushAtRef.current = 0;
+    const liveRef = rtdbRef(rtdb, LIVE_RTDB_PATH);
+
+    const unsubscribe = onValue(
+      liveRef,
+      (snapshot) => {
+        if (isCleanedUp) return;
+        const val = snapshot.val();
+        if (!val || typeof val !== "object") return;
+
+        // Ignore live RTDB pushes while a 10-second demo simulation override is active
+        if (isSimulatingRef.current) return;
+
+        const lowerMap = {};
+        Object.keys(val).forEach((k) => {
+          lowerMap[k.toLowerCase()] = val[k];
+        });
+
+        const vRaw = lowerMap.voltage ?? lowerMap.bus_voltage;
+        if (vRaw === undefined || vRaw === null || Number.isNaN(parseFloat(vRaw))) return;
+
+        const toNum = (v, fallback) => {
+          const n = parseFloat(v);
+          return Number.isFinite(n) ? n : fallback;
+        };
+
+        const normalized = {
+          Voltage: toNum(vRaw, 0.0),
+          Current: toNum(lowerMap.current ?? lowerMap.current_amps, 0.0),
+          Temperature: toNum(lowerMap.temperature ?? lowerMap.temp ?? lowerMap.motor_temp, 0.0),
+          motor_rpm: toNum(lowerMap.motor_rpm ?? lowerMap.rpm, 0.0),
+          ambient_temp: toNum(lowerMap.ambient_temp, 25.0),
+          ambient_humidity: toNum(lowerMap.ambient_humidity, 50.0),
+          vibration_x: toNum(lowerMap.vibration_x, 0.05),
+          vibration_y: toNum(lowerMap.vibration_y, 0.08),
+          vibration_z: toNum(lowerMap.vibration_z, 9.81),
+          chassis: LIVE_ESP32_CHASSIS,
+        };
+
+        lastRtdbPushAtRef.current = Date.now();
+        setTelemetry(normalized);
+        updateRollingHistory(normalized);
+        setSource(`FIREBASE_RTDB_REALTIME_${LIVE_ESP32_CHASSIS}`);
+
+        // Trigger immediate ML diagnosis, voice alert script, and Gmail alert to real logged-in email
+        const seq = ++diagnoseSeqRef.current;
+        fetch(`${API_BASE}/api/diagnose/${encodeURIComponent(userChassis)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...normalized,
+            ownerEmail,
+            ownerName,
+            userId: userProfile?.userId || currentUser?.uid || "OWN-DEFAULT",
+            vehicleModel: userProfile?.vehicleModel || "Nexon EV",
+          }),
+        })
+          .then((res) => (res.ok ? res.json() : null))
+          .then((data) => {
+            if (isCleanedUp || !data || seq !== diagnoseSeqRef.current) return;
+            if (data.is_simulating) return;
+            if (data.agent_result) setAgentResult(data.agent_result);
+          })
+          .catch((err) => {
+            console.warn("Realtime diagnose request failed:", err);
+          });
+      },
+      (error) => {
+        lastRtdbPushAtRef.current = 0;
+        console.warn(`Firebase RTDB listener error for ${LIVE_RTDB_PATH}:`, error);
+      }
+    );
+
+    return () => {
+      isCleanedUp = true;
+      lastRtdbPushAtRef.current = 0;
+      unsubscribe();
+    };
+  }, [isDriverReady, userChassis, ownerEmail, ownerName, userProfile?.userId, userProfile?.vehicleModel, currentUser?.uid]);
+
+  // WebSocket Live Stream per Chassis (automatic 1s backup + simulation sync)
+  useEffect(() => {
+    if (!isDriverReady || !userChassis) return;
 
     let ws = null;
     let fallbackInterval = null;
+    let isCleanedUp = false;
+    lastProcessedSignatureRef.current = null;
 
+    const encodedChassis = encodeURIComponent(userChassis);
+    const ownerQuery = ownerEmail
+      ? `?email=${encodeURIComponent(ownerEmail)}&fullName=${encodeURIComponent(ownerName)}`
+      : "";
     const wsProtocol = API_BASE.startsWith("https") ? "wss" : "ws";
     const cleanHost = API_BASE.replace(/^https?:\/\//, "");
-    const chassisWsUrl = `${wsProtocol}://${cleanHost}/ws/telemetry/${userChassis}`;
+    const chassisWsUrl = `${wsProtocol}://${cleanHost}/ws/telemetry/${encodedChassis}${ownerQuery}`;
+
+    const applyIncomingData = (data) => {
+      if (isCleanedUp) return;
+      const incomingSim = typeof data.is_simulating === "boolean" ? data.is_simulating : false;
+      const wasSimulating = isSimulatingRef.current;
+
+      if (typeof data.is_simulating === "boolean") {
+        // Ignore stale false frames right after triggering a simulation
+        if (!data.is_simulating && Date.now() < simStartingUntilRef.current) {
+          return;
+        }
+        isSimulatingRef.current = data.is_simulating;
+        setIsSimulating(data.is_simulating);
+        if (!data.is_simulating && countdownIntervalRef.current) {
+          clearInterval(countdownIntervalRef.current);
+          countdownIntervalRef.current = null;
+          setSimulationCountdown(0);
+        }
+      }
+
+      // Let direct RTDB onValue drive updates immediately; WS fills in automatically whenever idle/fallback/simulating
+      if (!incomingSim && !wasSimulating && Date.now() - lastRtdbPushAtRef.current < 1500) {
+        return;
+      }
+
+      if (data.telemetry) {
+        setTelemetry(data.telemetry);
+        updateRollingHistory(data.telemetry);
+      }
+      if (data.agent_result) setAgentResult(data.agent_result);
+      if (data.source) setSource(data.source);
+    };
 
     const connect = () => {
       try {
         ws = new WebSocket(chassisWsUrl);
-        ws.onopen = () => setSource(`LIVE_WS_${userChassis}`);
+        ws.onopen = () => {
+          if (isCleanedUp) return;
+          if (fallbackInterval) {
+            clearInterval(fallbackInterval);
+            fallbackInterval = null;
+          }
+          if (Date.now() - lastRtdbPushAtRef.current >= 1500) {
+            setSource(`LIVE_WS_${userChassis}`);
+          }
+        };
         ws.onmessage = (event) => {
-          const data = JSON.parse(event.data);
-          if (data.telemetry) {
-            setTelemetry(data.telemetry);
-            updateRollingHistory(data.telemetry);
-          }
-          if (data.agent_result) setAgentResult(data.agent_result);
-          if (data.source) setSource(data.source);
-          if (typeof data.is_simulating === "boolean") {
-            setIsSimulating(data.is_simulating);
-            if (!data.is_simulating && countdownIntervalRef.current) {
-              clearInterval(countdownIntervalRef.current);
-              setSimulationCountdown(0);
-            }
+          if (isCleanedUp) return;
+          try {
+            const data = JSON.parse(event.data);
+            applyIncomingData(data);
+          } catch (parseErr) {
+            console.error("Invalid telemetry WebSocket payload:", parseErr);
           }
         };
-        ws.onerror = () => setSource("POLLING_FALLBACK");
-        ws.onclose = () => {
+        ws.onerror = () => {
+          if (isCleanedUp) return;
           setSource("POLLING_FALLBACK");
-          if (!fallbackInterval) fallbackInterval = setInterval(fetchLatest, 2000);
         };
-      } catch (err) {
+        ws.onclose = () => {
+          if (isCleanedUp) return;
+          setSource("POLLING_FALLBACK");
+          if (!fallbackInterval) fallbackInterval = setInterval(fetchLatest, 1000);
+        };
+      } catch {
+        if (isCleanedUp) return;
         setSource("POLLING_FALLBACK");
-        fallbackInterval = setInterval(fetchLatest, 2000);
+        fallbackInterval = setInterval(fetchLatest, 1000);
       }
     };
 
     const fetchLatest = async () => {
+      if (isCleanedUp) return;
       try {
-        const res = await fetch(`${API_BASE}/api/state/latest/${userChassis}`);
+        const res = await fetch(`${API_BASE}/api/state/latest/${encodedChassis}${ownerQuery}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        if (data.telemetry) {
-          setTelemetry(data.telemetry);
-          updateRollingHistory(data.telemetry);
-        }
-        if (data.agent_result) setAgentResult(data.agent_result);
-        if (data.source) setSource(data.source);
-        if (typeof data.is_simulating === "boolean") {
-          setIsSimulating(data.is_simulating);
-          if (!data.is_simulating && countdownIntervalRef.current) {
-            clearInterval(countdownIntervalRef.current);
-            setSimulationCountdown(0);
-          }
-        }
-      } catch (e) {
-        setSource("DISCONNECTED");
+        applyIncomingData(data);
+      } catch {
+        if (!isCleanedUp) setSource("DISCONNECTED");
       }
     };
 
+    // Fetch latest live snapshot immediately on login while RTDB/WS streams connect
+    fetchLatest();
     connect();
 
     return () => {
+      isCleanedUp = true;
       if (ws) ws.close(1000, `User closed session (${userChassis})`);
       if (fallbackInterval) clearInterval(fallbackInterval);
+      if (countdownIntervalRef.current) {
+        clearInterval(countdownIntervalRef.current);
+        countdownIntervalRef.current = null;
+      }
       if (typeof window !== "undefined" && window.speechSynthesis) {
         window.speechSynthesis.cancel();
       }
-
-      fetch(`${API_BASE}/api/session/unbind`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ chassisNumber: userChassis })
-      }).catch(() => {});
-
-      setTelemetry(defaultContextValue.telemetry);
-      setAgentResult(null);
-      setHistory([]);
-      setSource("STANDBY_OFFLINE");
       hasSpokenInitialGreetingRef.current = false;
       lastSpokenSignatureRef.current = null;
+      lastProcessedSignatureRef.current = null;
     };
-  }, [isAdmin, userChassis]);
+  }, [isDriverReady, userChassis, ownerEmail, ownerName]);
 
   // 10-Second Countdown Simulation Trigger
   const triggerSimulation = async (faultClass) => {
@@ -479,6 +611,8 @@ export function TelemetryProvider({ children }) {
       clearInterval(countdownIntervalRef.current);
     }
 
+    simStartingUntilRef.current = Date.now() + 2000;
+    isSimulatingRef.current = true;
     setIsSimulating(true);
     setSimulationCountdown(10);
 
@@ -486,7 +620,25 @@ export function TelemetryProvider({ children }) {
       setSimulationCountdown((prev) => {
         if (prev <= 1) {
           clearInterval(countdownIntervalRef.current);
+          countdownIntervalRef.current = null;
+          isSimulatingRef.current = false;
           setIsSimulating(false);
+          // Automatically snap back to live Firebase RTDB without requiring manual reset
+          const ownerQuery = ownerEmail
+            ? `?email=${encodeURIComponent(ownerEmail)}&fullName=${encodeURIComponent(ownerName)}`
+            : "";
+          fetch(`${API_BASE}/api/state/latest/${encodeURIComponent(userChassis)}${ownerQuery}`)
+            .then((r) => (r.ok ? r.json() : null))
+            .then((latestData) => {
+              if (!latestData) return;
+              if (latestData.telemetry) {
+                setTelemetry(latestData.telemetry);
+                updateRollingHistory(latestData.telemetry);
+              }
+              if (latestData.agent_result) setAgentResult(latestData.agent_result);
+              if (latestData.source) setSource(latestData.source);
+            })
+            .catch(() => {});
           return 0;
         }
         return prev - 1;
@@ -494,7 +646,8 @@ export function TelemetryProvider({ children }) {
     }, 1000);
 
     try {
-      const res = await fetch(`${API_BASE}/api/simulate/${userChassis}/${faultClass}`, { method: "POST" });
+      const res = await fetch(`${API_BASE}/api/simulate/${encodeURIComponent(userChassis)}/${faultClass}`, { method: "POST" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       if (data.state) {
         setTelemetry(data.state.telemetry);
@@ -504,22 +657,45 @@ export function TelemetryProvider({ children }) {
       }
     } catch (e) {
       console.error(`Simulation trigger failed for ${userChassis}:`, e);
+      simStartingUntilRef.current = 0;
       setIsSimulating(false);
       setSimulationCountdown(0);
-      clearInterval(countdownIntervalRef.current);
+      if (countdownIntervalRef.current) {
+        clearInterval(countdownIntervalRef.current);
+        countdownIntervalRef.current = null;
+      }
     }
   };
 
   const resetSimulation = async () => {
     if (!userChassis) return;
+    simStartingUntilRef.current = 0;
+    isSimulatingRef.current = false;
+    lastRtdbPushAtRef.current = 0;
     if (countdownIntervalRef.current) {
       clearInterval(countdownIntervalRef.current);
+      countdownIntervalRef.current = null;
     }
     setIsSimulating(false);
     setSimulationCountdown(0);
 
     try {
-      await fetch(`${API_BASE}/api/simulate/${userChassis}/reset`, { method: "POST" });
+      const res = await fetch(`${API_BASE}/api/simulate/${encodeURIComponent(userChassis)}/reset`, { method: "POST" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      // Immediately pull latest live RTDB snapshot & diagnosis after clearing simulation
+      const ownerQuery = ownerEmail
+        ? `?email=${encodeURIComponent(ownerEmail)}&fullName=${encodeURIComponent(ownerName)}`
+        : "";
+      const latestRes = await fetch(`${API_BASE}/api/state/latest/${encodeURIComponent(userChassis)}${ownerQuery}`);
+      if (latestRes.ok) {
+        const latestData = await latestRes.json();
+        if (latestData.telemetry) {
+          setTelemetry(latestData.telemetry);
+          updateRollingHistory(latestData.telemetry);
+        }
+        if (latestData.agent_result) setAgentResult(latestData.agent_result);
+        if (latestData.source) setSource(latestData.source);
+      }
     } catch (e) {
       console.error("Reset simulation error:", e);
     }

@@ -62,6 +62,18 @@ export default function VehicleModelManager({ vehicleModels, manufacturerName, o
       return;
     }
 
+    const toNum = (val, fallback) => {
+      const n = parseFloat(val);
+      return Number.isFinite(n) ? n : fallback;
+    };
+
+    const parsedVMin = toNum(formData.voltage_min, 0.0);
+    const parsedVMax = toNum(formData.voltage_max, 15.0);
+    if (parsedVMin >= parsedVMax) {
+      alert("Voltage Min (Sag Cutoff) must be less than Voltage Max (Surge).");
+      return;
+    }
+
     setSaving(true);
     const docId = editingId || formData.modelName.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-");
 
@@ -70,25 +82,30 @@ export default function VehicleModelManager({ vehicleModels, manufacturerName, o
       .map((c) => c.trim().toUpperCase())
       .filter((c) => c.length > 0);
 
+    const parsedIMax = toNum(formData.current_max, 0.85);
+    const parsedTMax = toNum(formData.temp_max, 38.0);
+    const parsedRpmMax = toNum(formData.rpm_max, 260);
+    const parsedVibMax = toNum(formData.vibration_max, 2.2);
+
     const payload = {
       id: docId,
       modelName: formData.modelName.trim(),
       manufacturer: formData.manufacturer.trim() || manufacturerName || "Tata Motors",
-      voltage_min: parseFloat(formData.voltage_min) || 0.0,
-      voltage_nominal: parseFloat(formData.voltage_nominal) || 11.8,
-      voltage_max: parseFloat(formData.voltage_max) || 15.0,
-      voltage_sag_limit: parseFloat(formData.voltage_min) || 0.0,
-      current_nominal: parseFloat(formData.current_nominal) || 0.20,
-      current_max: parseFloat(formData.current_max) || 0.85,
-      current_overload_limit: parseFloat(formData.current_max) || 0.85,
-      temp_nominal: parseFloat(formData.temp_nominal) || 28.0,
-      temp_max: parseFloat(formData.temp_max) || 38.0,
-      temp_critical_limit: parseFloat(formData.temp_max) || 38.0,
-      rpm_min: parseFloat(formData.rpm_min) || 0,
-      rpm_max: parseFloat(formData.rpm_max) || 260,
-      rpm_max_rated: parseFloat(formData.rpm_max) || 260,
-      vibration_max: parseFloat(formData.vibration_max) || 2.2,
-      vibration_limit: parseFloat(formData.vibration_max) || 2.2,
+      voltage_min: parsedVMin,
+      voltage_nominal: toNum(formData.voltage_nominal, 11.8),
+      voltage_max: parsedVMax,
+      voltage_sag_limit: parsedVMin,
+      current_nominal: toNum(formData.current_nominal, 0.20),
+      current_max: parsedIMax,
+      current_overload_limit: parsedIMax,
+      temp_nominal: toNum(formData.temp_nominal, 28.0),
+      temp_max: parsedTMax,
+      temp_critical_limit: parsedTMax,
+      rpm_min: toNum(formData.rpm_min, 0),
+      rpm_max: parsedRpmMax,
+      rpm_max_rated: parsedRpmMax,
+      vibration_max: parsedVibMax,
+      vibration_limit: parsedVibMax,
       assignedChassis: chassisArray,
       updatedAt: Date.now(),
     };
@@ -102,7 +119,7 @@ export default function VehicleModelManager({ vehicleModels, manufacturerName, o
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ modelId: docId, modelData: payload }),
-      }).catch(() => {});
+      }).catch((err) => console.error("Backend model sync error:", err));
 
       handleCancel();
       if (onRefresh) onRefresh();

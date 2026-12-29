@@ -154,7 +154,20 @@ def run_test_suite():
         "vehicleId": "VEH-TEST-01",
         "vehicleModel": "VoltPulse Testbench Unit",
         "email": "test@voltpulse.com",
-        "fullName": "Test Vehicle Owner"
+        "fullName": "Test Vehicle Owner",
+        "calibration": {
+            "modelName": "VoltPulse 5V Testbench",
+            "voltage_min": 3.5,
+            "voltage_max": 5.5,
+            "voltage_nominal": 4.35,
+            "current_nominal": 0.85,
+            "current_max": 2.0,
+            "temp_nominal": 28.0,
+            "temp_max": 55.0,
+            "rpm_min": 30,
+            "rpm_max": 300,
+            "vibration_max": 4.0,
+        },
     }
 
     for idx, tc in enumerate(TEST_SUITE, 1):

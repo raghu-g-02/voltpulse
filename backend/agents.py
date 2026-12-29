@@ -15,6 +15,13 @@ FAULT_NAME_MAP = {
     4: "Drivetrain Severe Mechanical Vibration & Imbalance",
 }
 
+VOICE_ALERT_MAP = {
+    0: "Vehicle condition is normal. You may continue your journey. The system is monitoring your vehicle.",
+    1: "Motor overload detected. Reduce acceleration and avoid putting extra load on the motor. Continuous overload may cause motor overheating or damage. Stop safely if the warning continues and arrange a service check.",
+    2: "Electrical voltage abnormal. Ease off the accelerator. Continuous voltage instability may affect vehicle performance or damage electrical components. If the warning continues, pull over safely and contact roadside assistance.",
+    3: "Critical battery temperature detected. Pull over safely and stop the vehicle. Continued overheating may cause serious battery damage and create a fire risk. Move away if you notice smoke or a burning smell, and contact emergency assistance.",
+}
+
 DEFAULT_MODEL_CALIBRATION = {
     "modelName": "Nexon EV",
     "manufacturer": "Tata Motors",
@@ -28,8 +35,16 @@ DEFAULT_MODEL_CALIBRATION = {
     "rpm_min": 30,
     "rpm_max": 260,
     "vibration_max": 2.2,
-    "assignedChassis": ["MAT612089N1A23456"],
+    "assignedChassis": [],
 }
+
+def _to_float(val, default: float = 0.0) -> float:
+    if val is None:
+        return default
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
 
 class PredictiveDiagnosticAgent:
     """
@@ -37,15 +52,15 @@ class PredictiveDiagnosticAgent:
     """
 
     def diagnose(self, telemetry: dict, model_calibration: dict = None) -> dict:
-        v = float(telemetry.get("Voltage", telemetry.get("bus_voltage", 0.0)))
-        i = float(telemetry.get("Current", telemetry.get("current_amps", 0.0)))
-        t = float(telemetry.get("Temperature", telemetry.get("motor_temp", 0.0)))
-        rpm = float(telemetry.get("motor_rpm", telemetry.get("rpm", 0.0)))
-        amb_t = float(telemetry.get("ambient_temp", 25.0))
-        amb_h = float(telemetry.get("ambient_humidity", 50.0))
-        vib_x = float(telemetry.get("vibration_x", 0.0))
-        vib_y = float(telemetry.get("vibration_y", 0.0))
-        vib_z = float(telemetry.get("vibration_z", 9.81))
+        v = _to_float(telemetry.get("Voltage", telemetry.get("bus_voltage", 0.0)), 0.0)
+        i = _to_float(telemetry.get("Current", telemetry.get("current_amps", 0.0)), 0.0)
+        t = _to_float(telemetry.get("Temperature", telemetry.get("motor_temp", 0.0)), 0.0)
+        rpm = _to_float(telemetry.get("motor_rpm", telemetry.get("rpm", 0.0)), 0.0)
+        amb_t = _to_float(telemetry.get("ambient_temp", 25.0), 25.0)
+        amb_h = _to_float(telemetry.get("ambient_humidity", 50.0), 50.0)
+        vib_x = _to_float(telemetry.get("vibration_x", 0.0), 0.0)
+        vib_y = _to_float(telemetry.get("vibration_y", 0.0), 0.0)
+        vib_z = _to_float(telemetry.get("vibration_z", 9.81), 9.81)
 
         limits = model_calibration if model_calibration and isinstance(model_calibration, dict) else DEFAULT_MODEL_CALIBRATION
 
@@ -76,6 +91,15 @@ class PredictiveDiagnosticAgent:
                 "driver_suggestion": "Power on battery and logic rail to begin real-time monitoring.",
                 "dtc_code": "DTC-SYS-000",
                 "model_applied": model_name,
+                "applied_thresholds": {
+                    "voltage_min": v_min,
+                    "voltage_max": v_max,
+                    "current_max": i_max,
+                    "temp_max": t_max,
+                    "rpm_min": rpm_min,
+                    "rpm_max": rpm_max,
+                    "vibration_max": vib_max,
+                },
                 "normalized_stress": {
                     "voltage_breach": 0.0,
                     "current_load": 0.0,
@@ -120,41 +144,61 @@ class PredictiveDiagnosticAgent:
         # Check 1: Voltage boundary
         if norm_v_stress >= 1.0 or ml_fault_class == 2:
             fault_classes_detected.add(2)
-            condition_desc = f"{v:.2f}V < {v_min:.2f}V Min Sag" if v < v_min else f"{v:.2f}V > {v_max:.2f}V Max Surge"
+            if norm_v_stress >= 1.0:
+                condition_desc = f"{v:.2f}V < {v_min:.2f}V Min Sag" if v < v_min else f"{v:.2f}V > {v_max:.2f}V Max Surge"
+                breach_msg = f"Voltage {condition_desc} (Safe Envelope: {v_min:.2f}V - {v_max:.2f}V)"
+                sugg_msg = f"Voltage outside OEM envelope ({v_min:.2f}V - {v_max:.2f}V). Check battery charge state and supply."
+            else:
+                breach_msg = f"ML Model Flagged Electrical/Voltage Anomaly (Voltage: {v:.2f}V, Safe Envelope: {v_min:.2f}V - {v_max:.2f}V)"
+                sugg_msg = f"ML diagnostic engine detected an electrical anomaly at {v:.2f}V. Inspect battery and inverter bus."
             active_fault_items.append({
                 "class": 2,
                 "label": FAULT_NAME_MAP[2],
                 "subsystem": "Traction Voltage Rail",
                 "severity": "CRITICAL",
                 "dtc": "DTC-ELEC-202",
-                "threshold_breach": f"Voltage {condition_desc} (Safe Envelope: {v_min:.2f}V - {v_max:.2f}V)",
-                "suggestion": f"Voltage outside OEM envelope ({v_min:.2f}V - {v_max:.2f}V). Check battery charge state and supply."
+                "threshold_breach": breach_msg,
+                "suggestion": sugg_msg
             })
 
         # Check 2: Current overload
         if norm_i_stress >= 1.0 or (i >= (i_max * 0.75) and rpm < rpm_min) or ml_fault_class == 1:
             fault_classes_detected.add(1)
+            if norm_i_stress >= 1.0 or (i >= (i_max * 0.75) and rpm < rpm_min):
+                breach_msg = f"Current {i:.2f}A >= {i_max:.2f}A Cutoff (Stress: {norm_i_stress*100:.0f}%)"
+                sugg_msg = f"Current breached OEM cutoff ({i_max:.2f}A). Check motor for mechanical binding or wheel stall."
+            else:
+                breach_msg = f"ML Model Flagged Drivetrain Overload (Current: {i:.2f}A, OEM Cutoff: {i_max:.2f}A)"
+                sugg_msg = f"ML diagnostic engine detected drivetrain overload at {i:.2f}A. Inspect motor and gearbox."
             active_fault_items.append({
                 "class": 1,
                 "label": FAULT_NAME_MAP[1],
                 "subsystem": "Drivetrain Gearbox & Motor",
                 "severity": "HIGH",
                 "dtc": "DTC-MECH-101",
-                "threshold_breach": f"Current {i:.2f}A >= {i_max:.2f}A Cutoff (Stress: {norm_i_stress*100:.0f}%)",
-                "suggestion": f"Current breached OEM cutoff ({i_max:.2f}A). Check motor for mechanical binding or wheel stall."
+                "threshold_breach": breach_msg,
+                "suggestion": sugg_msg
             })
 
         # Check 3: Thermal cutoff
         if norm_t_stress >= 1.0 or t >= t_max or ml_fault_class == 3:
             fault_classes_detected.add(3)
+            temp_delta = t - amb_t
+            delta_str = f"+{temp_delta:.1f}°C" if temp_delta >= 0 else f"{temp_delta:.1f}°C"
+            if norm_t_stress >= 1.0 or t >= t_max:
+                breach_msg = f"Temperature {t:.1f}°C >= {t_max:.1f}°C Cutoff (Delta: {delta_str})"
+                sugg_msg = f"Temperature exceeded safety limit ({t_max:.1f}°C). Pull over safely and let powertrain cool."
+            else:
+                breach_msg = f"ML Model Flagged Thermal Anomaly Pattern (Temp: {t:.1f}°C, Cutoff: {t_max:.1f}°C, Delta: {delta_str})"
+                sugg_msg = f"ML model flagged a thermal runaway pattern (current temp {t:.1f}°C vs cutoff {t_max:.1f}°C). Pull over safely and inspect pack."
             active_fault_items.append({
                 "class": 3,
                 "label": FAULT_NAME_MAP[3],
                 "subsystem": "Thermal Enclosure",
                 "severity": "EMERGENCY",
                 "dtc": "DTC-THERM-303",
-                "threshold_breach": f"Temperature {t:.1f}°C >= {t_max:.1f}°C Cutoff (Delta: +{(t - amb_t):.1f}°C)",
-                "suggestion": f"Temperature exceeded safety limit ({t_max:.1f}°C). Pull over safely and let powertrain cool."
+                "threshold_breach": breach_msg,
+                "suggestion": sugg_msg
             })
 
         # Check 4: Dynamic vibration
@@ -194,7 +238,11 @@ class PredictiveDiagnosticAgent:
             combined_suggestion = " ".join(suggestions_list)
             primary_severity = "EMERGENCY" if 3 in fault_classes_detected else ("CRITICAL" if 2 in fault_classes_detected else "HIGH")
             primary_asil = "ASIL-D" if 3 in fault_classes_detected else ("ASIL-C" if 2 in fault_classes_detected else "ASIL-B")
-            primary_dtc = active_fault_items[0]["dtc"]
+            primary_fault_item = next(
+                (item for item in active_fault_items if item["class"] == primary_class),
+                active_fault_items[0],
+            )
+            primary_dtc = primary_fault_item["dtc"]
             hazard_desc = f"Threshold breach detected across {active_count} channel(s) on {model_name}."
 
         freeze_frame = {
@@ -248,38 +296,37 @@ class AutonomousOutreachAgent:
         self.EMAIL_COOLDOWN_SECONDS = 180
 
     def generate_human_voice_script(self, diagnosis: dict, raw_telemetry: dict) -> str:
-        fault_classes = [c for c in diagnosis.get("fault_classes", [0]) if c != 0]
-        temp = raw_telemetry.get("Temperature", raw_telemetry.get("motor_temp", 28.0))
-        curr = raw_telemetry.get("Current", 0.2)
-        volt = raw_telemetry.get("Voltage", 11.8)
+        fault_classes = sorted({c for c in diagnosis.get("fault_classes", [0]) if c != 0}, reverse=True)
+        active_faults = diagnosis.get("active_faults", [])
+        active_dtcs = {f.get("dtc") for f in active_faults if isinstance(f, dict)}
 
         if not fault_classes:
-            return "System recovered. All powertrain readings have normalized. It is now safe and fine to drive."
+            return VOICE_ALERT_MAP[0]
 
         if len(fault_classes) > 1:
-            return (
-                f"Warning! Multiple calibrated limits breached: current draw at {curr:.2f} amperes "
-                f"and temperature at {temp:.1f} degrees. Please ease off throttle immediately."
-            )
+            scripts = [VOICE_ALERT_MAP[c] for c in fault_classes if c in VOICE_ALERT_MAP]
+            return " ".join(scripts) if scripts else VOICE_ALERT_MAP[fault_classes[0]]
 
         single = fault_classes[0]
-        if single == 1:
-            return f"Caution: Motor transmission stall detected! Current draw reached {curr:.2f} amperes. Please relieve mechanical load."
-        elif single == 2:
-            return f"Notice: Voltage out of calibrated safe range at {volt:.2f} volts. Battery recharge or check required."
-        elif single == 3:
-            return f"Emergency safety alert: Battery temperature has climbed to {temp:.1f} degrees Celsius, breaching safety threshold!"
+        if single == 1 and "DTC-VIB-404" in active_dtcs and "DTC-MECH-101" not in active_dtcs:
+            return "Caution: Severe drivetrain vibration detected! Please reduce speed and inspect motor mounts."
 
-        return "Warning: Powertrain anomaly detected."
+        return VOICE_ALERT_MAP.get(single, VOICE_ALERT_MAP[0])
 
     def send_gmail_alert(self, diagnosis: dict, raw_telemetry: dict, voice_script: str, active_owner: dict):
         fault_classes = [c for c in diagnosis.get("fault_classes", [0]) if c != 0]
         if not ENABLE_GMAIL_ALERTS or not fault_classes:
             return
 
-        recipient_email = active_owner.get("email")
-        chassis = active_owner.get("chassisNumber", raw_telemetry.get("chassis", "MAT612089N1A23456"))
-        if not recipient_email or not SENDER_APP_PASSWORD:
+        recipient_email = (active_owner.get("email") or "").strip()
+        chassis = active_owner.get("chassisNumber") or raw_telemetry.get("chassis") or "LIVE-DEVICE"
+        # Never send alerts to empty or placeholder fallback emails
+        if (
+            not recipient_email
+            or "@" not in recipient_email
+            or recipient_email.lower() in ("driver@voltpulse.io", "placeholder@voltpulse.io")
+            or not SENDER_APP_PASSWORD
+        ):
             return
 
         current_time = time.time()

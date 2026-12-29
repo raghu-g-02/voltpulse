@@ -2,18 +2,28 @@
 import React from "react";
 import Navbar from "../components/Navbar";
 import { 
-  Gauge, UserCheck, ShieldCheck, ArrowRight, Car, 
-  CheckCircle2, AlertOctagon, Activity
+  Gauge, UserCheck, ShieldCheck, ArrowRight,
+  CheckCircle2, AlertOctagon, Activity, Zap, Thermometer, Droplets, Waves, Wind
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { useTelemetry } from "../context/TelemetryContext";
 
 export default function HomeDashboard({ onOpenConsole, onOpenAbout }) {
   const { userProfile } = useAuth();
-  const { agentResult } = useTelemetry();
+  const { telemetry, agentResult, source } = useTelemetry();
   
   const faultClass = agentResult?.diagnosis?.fault_class ?? 0;
   const isSafe = faultClass === 0;
+  const v = parseFloat(telemetry?.Voltage ?? 0);
+  const i = parseFloat(telemetry?.Current ?? 0);
+  const t = parseFloat(telemetry?.Temperature ?? 0);
+  const rpm = Math.round(telemetry?.motor_rpm ?? 0);
+  const ambT = parseFloat(telemetry?.ambient_temp ?? 25.0);
+  const ambH = parseFloat(telemetry?.ambient_humidity ?? 50.0);
+  const vx = parseFloat(telemetry?.vibration_x ?? 0);
+  const vy = parseFloat(telemetry?.vibration_y ?? 0);
+  const vz = parseFloat(telemetry?.vibration_z ?? 9.81);
+  const dynVib = Math.max(0.0, Math.abs(Math.sqrt(vx * vx + vy * vy + vz * vz) - 9.81));
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-800 p-4 md:p-8 font-sans">
@@ -49,7 +59,80 @@ export default function HomeDashboard({ onOpenConsole, onOpenAbout }) {
           </button>
         </div>
 
-        {/* 2. Navigation Action Tiles */}
+        {/* 2. Live Real-Time Firebase Telemetry Preview (Immediate on Login) */}
+        <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+            <div className="flex items-center gap-2">
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+              <span className="text-xs font-bold uppercase tracking-wider text-slate-900">
+                Live Real-Time Sensor Telemetry
+              </span>
+            </div>
+            <span className="text-[11px] font-mono font-bold text-cyan-700 bg-cyan-50 px-2.5 py-0.5 rounded-full border border-cyan-100">
+              {source || "STANDBY"}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3 text-xs">
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-100">
+              <div className="flex items-center justify-between text-slate-500 text-[10px] font-semibold uppercase">
+                <span>Voltage</span>
+                <Zap className="w-3.5 h-3.5 text-cyan-600" />
+              </div>
+              <div className="text-base font-black font-mono text-slate-900 mt-1">{v.toFixed(2)} V</div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-100">
+              <div className="flex items-center justify-between text-slate-500 text-[10px] font-semibold uppercase">
+                <span>Current</span>
+                <Activity className="w-3.5 h-3.5 text-blue-600" />
+              </div>
+              <div className="text-base font-black font-mono text-slate-900 mt-1">{i.toFixed(2)} A</div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-100">
+              <div className="flex items-center justify-between text-slate-500 text-[10px] font-semibold uppercase">
+                <span>Speed</span>
+                <Gauge className="w-3.5 h-3.5 text-indigo-600" />
+              </div>
+              <div className="text-base font-black font-mono text-slate-900 mt-1">{rpm} RPM</div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-100">
+              <div className="flex items-center justify-between text-slate-500 text-[10px] font-semibold uppercase">
+                <span>Temp</span>
+                <Thermometer className="w-3.5 h-3.5 text-amber-600" />
+              </div>
+              <div className="text-base font-black font-mono text-slate-900 mt-1">{t.toFixed(1)} °C</div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-100">
+              <div className="flex items-center justify-between text-slate-500 text-[10px] font-semibold uppercase">
+                <span>Ambient</span>
+                <Wind className="w-3.5 h-3.5 text-emerald-600" />
+              </div>
+              <div className="text-base font-black font-mono text-slate-900 mt-1">{ambT.toFixed(1)} °C</div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-100">
+              <div className="flex items-center justify-between text-slate-500 text-[10px] font-semibold uppercase">
+                <span>Humidity</span>
+                <Droplets className="w-3.5 h-3.5 text-teal-600" />
+              </div>
+              <div className="text-base font-black font-mono text-slate-900 mt-1">{ambH.toFixed(0)}%</div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-100">
+              <div className="flex items-center justify-between text-slate-500 text-[10px] font-semibold uppercase">
+                <span>Vibration</span>
+                <Waves className="w-3.5 h-3.5 text-purple-600" />
+              </div>
+              <div className="text-base font-black font-mono text-slate-900 mt-1">{dynVib.toFixed(2)}</div>
+            </div>
+          </div>
+        </div>
+
+        {/* 3. Navigation Action Tiles */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
           {/* Tile 1: Cockpit HUD */}
           <div 

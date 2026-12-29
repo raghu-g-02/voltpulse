@@ -8,6 +8,9 @@ FIREBASE_DATABASE_URL = os.getenv(
     "https://major-pro-8b1c9-default-rtdb.asia-southeast1.firebasedatabase.app"
 ).rstrip("/")
 
+LIVE_ESP32_CHASSIS = os.getenv("LIVE_ESP32_CHASSIS", "MAT612089N1A23456").strip().upper()
+LIVE_RTDB_PATH = os.getenv("LIVE_RTDB_PATH", f"/vehicles/{LIVE_ESP32_CHASSIS}/live").rstrip("/")
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE_DIR, "models", "xgb_powertrain_classifier_1111.json")
 METADATA_PATH = os.path.join(BASE_DIR, "models", "model_metadata_1111.json")

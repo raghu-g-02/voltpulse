@@ -20,17 +20,19 @@ function AppRouter() {
     return <PublicHomePage onNavigateToAuth={() => setAuthView("auth")} />;
   }
 
+  const isAdmin = String(userRole || "").trim().toLowerCase() === "admin";
+
   return (
     <TelemetryProvider key={currentUser.uid}>
-      {userRole === "admin" ? (
+      {isAdmin ? (
         internalView === "about" ? (
           <AboutDashboard 
             onBackToHome={() => setInternalView("home")} 
-            onOpenConsole={() => setInternalView("fleet")} 
+            onOpenConsole={(view) => setInternalView(view === "models" ? "models" : "fleet")} 
           />
         ) : (
           <AdminDashboard 
-            initialSubView={internalView === "fleet" ? "fleet" : "home"}
+            initialSubView={internalView === "models" ? "models" : internalView === "fleet" ? "fleet" : "home"}
             onBackToHome={() => setInternalView("home")} 
             onOpenAbout={() => setInternalView("about")} 
           />

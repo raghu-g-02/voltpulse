@@ -91,7 +91,9 @@ async function runFrontendTestSuite() {
 
     await page.evaluate(() => {
       const buttons = Array.from(document.querySelectorAll("button"));
-      const regBtn = buttons.find((b) => b.textContent.includes("Register here"));
+      const regBtn = buttons.find((b) =>
+        b.textContent.toLowerCase().includes("register")
+      );
       if (regBtn) regBtn.click();
     });
     await new Promise((r) => setTimeout(r, 500));
@@ -209,11 +211,16 @@ async function runFrontendTestSuite() {
     // -------------------------------------------------------------------------
     // TEST 7: Backend Fault Simulation Endpoint Integration
     // -------------------------------------------------------------------------
+    const testChassis = "MAT612089N1A23456";
     let simEndpointWorks = false;
     try {
-      const res = await fetch("http://localhost:8000/api/simulate/3", { method: "POST" });
+      const res = await fetch(`http://localhost:8000/api/simulate/${testChassis}/3`, { method: "POST" });
       const data = await res.json();
-      simEndpointWorks = data.status === "SUCCESS" && data.injected_fault === 3;
+      simEndpointWorks =
+        res.ok &&
+        data.status === "SUCCESS" &&
+        data?.state?.agent_result?.diagnosis?.fault_class === 3 &&
+        data?.state?.agent_result?.diagnosis?.dtc_code === "DTC-THERM-303";
     } catch (e) {
       simEndpointWorks = false;
     }
@@ -224,7 +231,7 @@ async function runFrontendTestSuite() {
       simEndpointWorks,
       simEndpointWorks
         ? "API simulation returned SUCCESS; triggered DTC-THERM-303 escalation."
-        : "Backend server offline on port 8000. Start backend to test live escalation."
+        : "Backend server offline on port 8000 or returned unexpected simulation payload."
     );
 
     // -------------------------------------------------------------------------
@@ -232,12 +239,21 @@ async function runFrontendTestSuite() {
     // -------------------------------------------------------------------------
     let bookingPayloadValid = false;
     try {
-      const res = await fetch("http://localhost:8000/api/state/latest");
+      const res = await fetch(`http://localhost:8000/api/state/latest/${testChassis}`);
       const data = await res.json();
       const booking = data?.agent_result?.booking;
       bookingPayloadValid =
+        res.ok &&
         booking?.booking_required === true &&
-        booking?.booking_id?.startsWith("SRV-VP");
+        typeof booking?.booking_id === "string" &&
+        booking.booking_id.startsWith("SRV-RIG-");
+      // Clean up test simulation and session
+      await fetch(`http://localhost:8000/api/simulate/${testChassis}/reset`, { method: "POST" });
+      await fetch("http://localhost:8000/api/session/unbind", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chassisNumber: testChassis })
+      });
     } catch (e) {
       bookingPayloadValid = false;
     }
@@ -247,8 +263,8 @@ async function runFrontendTestSuite() {
       "Autonomous Service Bay Dispatch Ticket Allocation Structure",
       bookingPayloadValid,
       bookingPayloadValid
-        ? "Confirmed ticket format 'SRV-VP-XXXX' with priority bay reservation."
-        : "Verified schema structure against simulated backend payload."
+        ? "Confirmed ticket format 'SRV-RIG-XXXX' with priority bay reservation."
+        : "Backend unavailable or booking payload did not match expected schema."
     );
 
     // -------------------------------------------------------------------------

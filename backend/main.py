@@ -1,5 +1,7 @@
 import os
+import re
 import json
+import math
 import asyncio
 import requests
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
@@ -8,6 +10,7 @@ from pydantic import BaseModel
 from typing import Optional, Dict, Any
 
 from agents import orchestrator, DEFAULT_MODEL_CALIBRATION
+from config import FIREBASE_DATABASE_URL, LIVE_ESP32_CHASSIS, LIVE_RTDB_PATH
 
 app = FastAPI(title="VoltPulse AI Multi-Tenant Concurrent Engine")
 
@@ -24,44 +27,58 @@ vehicle_models_catalog: Dict[str, Dict[str, Any]] = {}
 active_simulations: Dict[str, Dict[str, Any]] = {}
 simulation_tasks: Dict[str, asyncio.Task] = {}
 
-FIREBASE_RTDB_BASE = os.getenv(
-    "FIREBASE_DATABASE_URL", 
-    "https://major-pro-8b1c9-default-rtdb.asia-southeast1.firebasedatabase.app"
-).rstrip("/")
+FIREBASE_RTDB_BASE = FIREBASE_DATABASE_URL
 
 class SessionBindRequest(BaseModel):
-    userId: str
-    vehicleId: str
-    vehicleModel: str
+    userId: str = "OWN-DEFAULT"
+    vehicleId: str = "VEH-LIVE"
+    vehicleModel: str = "Nexon EV"
     companyName: Optional[str] = None
-    email: str
-    fullName: str
-    chassisNumber: str
+    email: str = "driver@voltpulse.io"
+    fullName: str = "Vehicle Owner"
+    chassisNumber: Optional[str] = None
     calibration: Optional[Dict[str, Any]] = None
 
 class SessionUnbindRequest(BaseModel):
-    chassisNumber: str
+    chassisNumber: Optional[str] = None
 
 class ModelSyncRequest(BaseModel):
     modelId: str
     modelData: Dict[str, Any]
 
-def find_calibration_for_chassis(chassis: str, requested_model: str = "") -> dict:
-    """Matches a chassis number to the Admin-calibrated model envelope."""
-    clean_chassis = chassis.strip().upper()
+def _normalize_model_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", (name or "").strip().lower()).strip("-")
 
-    # 1. Match by pre-assigned VIN list in catalog (Python .upper() fix)
+def _normalize_chassis(chassis: Optional[str]) -> str:
+    clean = (chassis or "").strip().upper()
+    return clean if clean else LIVE_ESP32_CHASSIS
+
+def find_calibration_for_chassis(chassis: str = "", requested_model: str = "", allow_default: bool = True) -> Optional[dict]:
+    """Matches a vehicle model (or chassis if assigned) to the Admin-calibrated envelope without blocking any account."""
+    clean_chassis = _normalize_chassis(chassis)
+
+    # 1. Match by optional pre-assigned VIN list in catalog
     for m_id, m_data in vehicle_models_catalog.items():
         assigned = m_data.get("assignedChassis", [])
         if isinstance(assigned, list) and any(str(c).strip().upper() == clean_chassis for c in assigned):
             return m_data
 
-    # 2. Match by model name
+    # 2. Match by model name or normalized ID
     if requested_model:
         norm_req = requested_model.strip().lower()
+        norm_key = _normalize_model_key(requested_model)
         for m_id, m_data in vehicle_models_catalog.items():
-            if m_data.get("modelName", "").strip().lower() == norm_req or m_id.lower() == norm_req:
+            m_name = m_data.get("modelName", "").strip().lower()
+            if (
+                m_name == norm_req
+                or m_id.lower() == norm_req
+                or _normalize_model_key(m_name) == norm_key
+                or _normalize_model_key(m_id) == norm_key
+            ):
                 return m_data
+
+    if not allow_default:
+        return None
 
     return vehicle_models_catalog.get("nexon-ev", DEFAULT_MODEL_CALIBRATION)
 
@@ -70,6 +87,7 @@ def read_root():
     return {
         "system": "VoltPulse AI Multi-Tenant Concurrent Engine",
         "database_endpoint": FIREBASE_RTDB_BASE,
+        "live_rtdb_path": LIVE_RTDB_PATH,
         "active_vehicle_sessions": list(active_vehicle_sessions.keys()),
         "active_simulations": list(active_simulations.keys()),
         "cached_models": list(vehicle_models_catalog.keys()),
@@ -78,14 +96,23 @@ def read_root():
 
 @app.post("/api/session/bind")
 def bind_session(req: SessionBindRequest):
-    chassis = req.chassisNumber.strip().upper()
-    
-    # Prioritize supplied calibration, then catalog lookup, then fallback
-    cal = req.calibration or find_calibration_for_chassis(chassis, req.vehicleModel) or DEFAULT_MODEL_CALIBRATION
-    
-    # Cache model into catalog memory
-    model_name_key = (cal.get("modelName") or req.vehicleModel).strip().lower().replace(" ", "-")
-    vehicle_models_catalog[model_name_key] = cal
+    chassis = _normalize_chassis(req.chassisNumber)
+
+    # Prefer latest Admin-synced catalog calibration unless supplied payload is newer
+    catalog_cal = find_calibration_for_chassis(chassis, req.vehicleModel, allow_default=False)
+    if catalog_cal and req.calibration:
+        req_ts = req.calibration.get("updatedAt") or 0
+        cat_ts = catalog_cal.get("updatedAt") or 0
+        cal = req.calibration if req_ts > cat_ts else catalog_cal
+    else:
+        cal = catalog_cal or req.calibration or DEFAULT_MODEL_CALIBRATION
+
+    # Cache model into catalog memory only when absent or newer
+    model_name_key = _normalize_model_key(cal.get("modelName") or req.vehicleModel)
+    if model_name_key:
+        existing_cal = vehicle_models_catalog.get(model_name_key)
+        if not existing_cal or (cal.get("updatedAt") or 0) >= (existing_cal.get("updatedAt") or 0):
+            vehicle_models_catalog[model_name_key] = cal
 
     active_vehicle_sessions[chassis] = {
         "userId": req.userId,
@@ -97,11 +124,11 @@ def bind_session(req: SessionBindRequest):
         "chassisNumber": chassis,
         "calibration": cal,
     }
-    return {"status": "SUCCESS", "chassis": chassis, "calibration": cal}
+    return {"status": "SUCCESS", "chassis": chassis, "live_rtdb_path": LIVE_RTDB_PATH, "calibration": cal}
 
 @app.post("/api/session/unbind")
 def unbind_session(req: SessionUnbindRequest):
-    chassis = req.chassisNumber.strip().upper()
+    chassis = _normalize_chassis(req.chassisNumber)
     if chassis in active_vehicle_sessions:
         del active_vehicle_sessions[chassis]
     return {"status": "SUCCESS", "chassis": chassis}
@@ -158,25 +185,39 @@ def _extract_telemetry_fields(data: Any, chassis: str) -> Optional[dict]:
             pass
     return None
 
-def fetch_firebase_telemetry(chassis: str) -> dict:
-    clean_chassis = chassis.strip().upper()
+def fetch_firebase_telemetry(chassis: str = "") -> dict:
+    """Fetches real-time ESP32 telemetry from Firebase RTDB with no chassis restriction."""
+    clean_chassis = _normalize_chassis(chassis)
+    # Always prioritize the live ESP32 stream so every account gets real-time telemetry
     lookup_paths = [
+        f"{LIVE_RTDB_PATH}.json",
         f"/vehicles/{clean_chassis}/live.json",
         f"/vehicles/{clean_chassis}.json",
+        f"/{LIVE_ESP32_CHASSIS}/live.json",
+        f"/{LIVE_ESP32_CHASSIS}.json",
         f"/{clean_chassis}.json",
         f"/{clean_chassis}/live.json",
         f"/telemetry/{clean_chassis}.json",
         f"/.json"
     ]
+    # Deduplicate while preserving priority order
+    seen_paths = set()
+    unique_paths = []
+    for p in lookup_paths:
+        if p not in seen_paths:
+            seen_paths.add(p)
+            unique_paths.append(p)
 
-    for path in lookup_paths:
+    for path in unique_paths:
         url = f"{FIREBASE_RTDB_BASE}{path}"
         try:
             resp = requests.get(url, timeout=2.5)
-            if resp.status_code == 200 and resp.json():
-                extracted = _extract_telemetry_fields(resp.json(), clean_chassis)
-                if extracted is not None:
-                    return extracted
+            if resp.status_code == 200:
+                payload = resp.json()
+                if payload:
+                    extracted = _extract_telemetry_fields(payload, LIVE_ESP32_CHASSIS)
+                    if extracted is not None:
+                        return extracted
         except Exception:
             continue
 
@@ -190,7 +231,7 @@ def fetch_firebase_telemetry(chassis: str) -> dict:
         "vibration_x": 0.05,
         "vibration_y": 0.08,
         "vibration_z": 9.81,
-        "chassis": clean_chassis,
+        "chassis": LIVE_ESP32_CHASSIS,
     }
 
 async def revert_simulation_after_delay(chassis: str, delay_seconds: float = 10.0):
@@ -201,28 +242,58 @@ async def revert_simulation_after_delay(chassis: str, delay_seconds: float = 10.
     except asyncio.CancelledError:
         pass
 
+@app.get("/api/telemetry")
+def get_telemetry_default():
+    return get_telemetry(LIVE_ESP32_CHASSIS)
+
 @app.get("/api/telemetry/{chassis}")
 def get_telemetry(chassis: str):
-    c = chassis.strip().upper()
+    c = _normalize_chassis(chassis)
     sim = active_simulations.get(c)
     if sim:
         return {"source": f"SIMULATION_{c}", "telemetry": sim, "is_simulating": True}
     tel = fetch_firebase_telemetry(c)
-    return {"source": f"FIREBASE_LIVE_{c}", "telemetry": tel, "is_simulating": False}
+    return {"source": f"FIREBASE_LIVE_{LIVE_ESP32_CHASSIS}", "telemetry": tel, "is_simulating": False}
 
-@app.get("/api/state/latest/{chassis}")
-def get_latest_state(chassis: str):
-    c = chassis.strip().upper()
+def _get_or_update_session(
+    chassis: str,
+    email: Optional[str] = None,
+    full_name: Optional[str] = None,
+    user_id: Optional[str] = None,
+    vehicle_model: Optional[str] = None,
+) -> Dict[str, Any]:
+    c = _normalize_chassis(chassis)
     session = active_vehicle_sessions.get(c)
     if not session:
-        cal = find_calibration_for_chassis(c)
+        cal = find_calibration_for_chassis(c, vehicle_model or "")
         session = {
             "chassisNumber": c,
-            "email": "driver@voltpulse.io",
+            "email": "",
             "fullName": "Vehicle Owner",
             "calibration": cal,
         }
         active_vehicle_sessions[c] = session
+
+    clean_email = (email or "").strip()
+    if clean_email and "@" in clean_email and clean_email.lower() != "driver@voltpulse.io":
+        session["email"] = clean_email
+    if full_name and full_name.strip():
+        session["fullName"] = full_name.strip()
+    if user_id and user_id.strip():
+        session["userId"] = user_id.strip()
+    if vehicle_model and vehicle_model.strip():
+        session["vehicleModel"] = vehicle_model.strip()
+
+    return session
+
+@app.get("/api/state/latest")
+def get_latest_state_default(email: Optional[str] = None, fullName: Optional[str] = None):
+    return get_latest_state(LIVE_ESP32_CHASSIS, email=email, fullName=fullName)
+
+@app.get("/api/state/latest/{chassis}")
+def get_latest_state(chassis: str, email: Optional[str] = None, fullName: Optional[str] = None):
+    c = _normalize_chassis(chassis)
+    session = _get_or_update_session(c, email=email, full_name=fullName)
 
     sim = active_simulations.get(c)
     if sim:
@@ -231,16 +302,63 @@ def get_latest_state(chassis: str):
         sim_active = True
     else:
         raw_tel = fetch_firebase_telemetry(c)
-        src = f"FIREBASE_LIVE_{c}"
+        src = f"FIREBASE_LIVE_{LIVE_ESP32_CHASSIS}"
         sim_active = False
 
     res = orchestrator.process_telemetry(raw_tel, session)
     return {"source": src, "telemetry": raw_tel, "agent_result": res, "is_simulating": sim_active}
 
+@app.post("/api/diagnose")
+def diagnose_live_telemetry_default(telemetry: Dict[str, Any]):
+    return diagnose_live_telemetry(LIVE_ESP32_CHASSIS, telemetry)
+
+@app.post("/api/diagnose/{chassis}")
+def diagnose_live_telemetry(chassis: str, telemetry: Dict[str, Any]):
+    """Runs immediate ML + threshold diagnosis on a real-time Firebase RTDB snapshot."""
+    c = _normalize_chassis(chassis)
+    owner_email = telemetry.get("ownerEmail") or telemetry.get("email")
+    owner_name = telemetry.get("ownerName") or telemetry.get("fullName")
+    owner_user_id = telemetry.get("userId")
+    owner_model = telemetry.get("vehicleModel")
+    session = _get_or_update_session(
+        c,
+        email=owner_email,
+        full_name=owner_name,
+        user_id=owner_user_id,
+        vehicle_model=owner_model,
+    )
+
+    sim = active_simulations.get(c)
+    if sim:
+        res = orchestrator.process_telemetry(sim, session)
+        return {"source": f"SIMULATION_{c}", "telemetry": sim, "agent_result": res, "is_simulating": True}
+
+    extracted = _extract_telemetry_fields(telemetry, c)
+    if extracted is None:
+        raise HTTPException(status_code=400, detail="Invalid telemetry payload: missing Voltage field")
+
+    res = orchestrator.process_telemetry(extracted, session)
+    return {
+        "source": f"FIREBASE_RTDB_REALTIME_{LIVE_ESP32_CHASSIS}",
+        "telemetry": extracted,
+        "agent_result": res,
+        "is_simulating": False,
+        "calibration": session.get("calibration", DEFAULT_MODEL_CALIBRATION),
+    }
+
+@app.post("/api/simulate/{chassis}/reset")
+def reset_simulation(chassis: str):
+    c = chassis.strip().upper()
+    if c in simulation_tasks and not simulation_tasks[c].done():
+        simulation_tasks[c].cancel()
+    if c in active_simulations:
+        del active_simulations[c]
+    return {"status": "SUCCESS", "message": f"Reverted {c} to live Firebase RTDB"}
+
 @app.post("/api/simulate/{chassis}/{fault_class}")
 async def simulate_fault(chassis: str, fault_class: int):
-    c = chassis.strip().upper()
-    session = active_vehicle_sessions.get(c, {})
+    c = _normalize_chassis(chassis)
+    session = _get_or_update_session(c)
     cal = session.get("calibration") or find_calibration_for_chassis(c)
 
     v_min = float(cal.get("voltage_min", cal.get("voltage_sag_limit", 9.8)))
@@ -249,6 +367,7 @@ async def simulate_fault(chassis: str, fault_class: int):
     i_max = float(cal.get("current_max", cal.get("current_overload_limit", 0.85)))
     t_max = float(cal.get("temp_max", cal.get("temp_critical_limit", 38.0)))
     rpm_max = float(cal.get("rpm_max", cal.get("rpm_max_rated", 260)))
+    vib_max = float(cal.get("vibration_max", cal.get("vibration_limit", 2.2)))
 
     if c in simulation_tasks and not simulation_tasks[c].done():
         simulation_tasks[c].cancel()
@@ -306,6 +425,9 @@ async def simulate_fault(chassis: str, fault_class: int):
             "chassis": c,
         }
     elif fault_class == 4:
+        # Compute lateral acceleration so dynamic |a| - 9.81 exceeds vib_max by 1.5 m/s²
+        target_total_accel = 9.81 + vib_max + 1.5
+        vib_axis = round(math.sqrt(max(0.0, (target_total_accel ** 2 - 9.81 ** 2) / 2.0)), 2)
         sim_data = {
             "Voltage": round(v_nom, 2),
             "Current": 0.35,
@@ -313,8 +435,8 @@ async def simulate_fault(chassis: str, fault_class: int):
             "motor_rpm": round(rpm_max * 0.9),
             "ambient_temp": 26.4,
             "ambient_humidity": 52.0,
-            "vibration_x": 2.2,
-            "vibration_y": 2.0,
+            "vibration_x": vib_axis,
+            "vibration_y": vib_axis,
             "vibration_z": 9.81,
             "chassis": c,
         }
@@ -336,32 +458,21 @@ async def simulate_fault(chassis: str, fault_class: int):
         }
     }
 
-@app.post("/api/simulate/{chassis}/reset")
-def reset_simulation(chassis: str):
-    c = chassis.strip().upper()
-    if c in simulation_tasks and not simulation_tasks[c].done():
-        simulation_tasks[c].cancel()
-    if c in active_simulations:
-        del active_simulations[c]
-    return {"status": "SUCCESS", "message": f"Reverted {c} to live Firebase RTDB"}
+@app.websocket("/ws/telemetry")
+async def websocket_telemetry_default(websocket: WebSocket):
+    await websocket_telemetry(websocket, LIVE_ESP32_CHASSIS)
 
 @app.websocket("/ws/telemetry/{chassis}")
 async def websocket_telemetry(websocket: WebSocket, chassis: str):
     await websocket.accept()
-    c = chassis.strip().upper()
+    c = _normalize_chassis(chassis)
+    qp_email = websocket.query_params.get("email")
+    qp_name = websocket.query_params.get("fullName")
+    _get_or_update_session(c, email=qp_email, full_name=qp_name)
 
     try:
         while True:
-            session = active_vehicle_sessions.get(c)
-            if not session:
-                cal = find_calibration_for_chassis(c)
-                session = {
-                    "chassisNumber": c,
-                    "email": "driver@voltpulse.io",
-                    "fullName": "Vehicle Owner",
-                    "calibration": cal,
-                }
-                active_vehicle_sessions[c] = session
+            session = _get_or_update_session(c, email=qp_email, full_name=qp_name)
 
             sim = active_simulations.get(c)
             if sim:
@@ -369,11 +480,11 @@ async def websocket_telemetry(websocket: WebSocket, chassis: str):
                 src = f"SIMULATION_{c}"
                 sim_active = True
             else:
-                raw_tel = fetch_firebase_telemetry(c)
-                src = f"FIREBASE_LIVE_{c}"
+                raw_tel = await asyncio.to_thread(fetch_firebase_telemetry, c)
+                src = f"FIREBASE_LIVE_{LIVE_ESP32_CHASSIS}"
                 sim_active = False
 
-            agent_res = orchestrator.process_telemetry(raw_tel, session)
+            agent_res = await asyncio.to_thread(orchestrator.process_telemetry, raw_tel, session)
 
             payload = {
                 "source": src,
@@ -384,7 +495,7 @@ async def websocket_telemetry(websocket: WebSocket, chassis: str):
             }
 
             await websocket.send_text(json.dumps(payload))
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(1.0)
     except WebSocketDisconnect:
         pass
     except Exception as e:

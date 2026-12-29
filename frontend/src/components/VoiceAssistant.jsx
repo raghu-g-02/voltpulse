@@ -11,7 +11,7 @@ export default function VoiceAssistant() {
 
   const handleTestSpeech = () => {
     setTestPlaying(true);
-    speakText(script || "VoltPulse AI audio assistant is functioning nominally.");
+    speakText(script || "Vehicle condition is normal. You may continue your journey. The system is monitoring your vehicle.");
     setTimeout(() => setTestPlaying(false), 3000);
   };
 
@@ -26,7 +26,7 @@ export default function VoiceAssistant() {
             <span>In-Vehicle Infotainment Voice Co-Pilot</span>
           </div>
           <p className="text-xs text-slate-600 italic mt-0.5 max-w-xl">
-            "{script || "All vehicle systems are looking healthy and running smoothly."}"
+            "{script || "Vehicle condition is normal. You may continue your journey. The system is monitoring your vehicle."}"
           </p>
         </div>
       </div>

@@ -15,6 +15,8 @@ const AuthContext = createContext();
 const rawApiBase = import.meta.env.VITE_API_BASE || "http://localhost:8000";
 const API_BASE = rawApiBase.replace(/\/$/, "");
 
+const DEFAULT_LIVE_CHASSIS = "MAT612089N1A23456";
+
 export function AuthProvider({ children }) {
   const [currentUser, setCurrentUser] = useState(null);
   const [userProfile, setUserProfile] = useState(null);
@@ -26,27 +28,10 @@ export function AuthProvider({ children }) {
   };
 
   const signup = async (email, password, role = "user", extraData = {}) => {
-    if (role === "user") {
-      const chassisToCheck = (extraData.chassisNumber || "").trim().toUpperCase();
-      if (!chassisToCheck) {
-        throw new Error("Chassis Number (VIN) is required for registration.");
-      }
-
-      const usersRef = collection(db, "users");
-      const q = query(usersRef, where("chassisNumber", "==", chassisToCheck));
-      const existingSnap = await getDocs(q);
-
-      if (!existingSnap.empty) {
-        throw new Error(
-          `Chassis Number ${chassisToCheck} is already registered to another owner. Each vehicle must have a unique account.`
-        );
-      }
-    }
-
     const userCredential = await createUserWithEmailAndPassword(auth, email, password);
     const user = userCredential.user;
 
-    let profile = {};
+    let profile;
 
     if (role === "admin") {
       profile = {
@@ -61,7 +46,7 @@ export function AuthProvider({ children }) {
         createdAt: new Date().toISOString()
       };
     } else {
-      const chassisClean = (extraData.chassisNumber || "MAT612089N1A23456").trim().toUpperCase();
+      const chassisClean = (extraData.chassisNumber || DEFAULT_LIVE_CHASSIS).trim().toUpperCase();
       const assignedVehicleId = extraData.vehicleId || `VEH-${chassisClean.slice(-6) || "EV01"}`;
 
       profile = {
@@ -89,19 +74,8 @@ export function AuthProvider({ children }) {
   const updateUserProfileData = async (updatedFields, newPassword = null) => {
     if (!currentUser) return;
 
-    if (updatedFields.chassisNumber && userRole === "user") {
-      const newChassis = updatedFields.chassisNumber.trim().toUpperCase();
-      const usersRef = collection(db, "users");
-      const q = query(usersRef, where("chassisNumber", "==", newChassis));
-      const snap = await getDocs(q);
-
-      const isTakenByAnother = snap.docs.some((d) => d.id !== currentUser.uid);
-      if (isTakenByAnother) {
-        throw new Error(
-          `Chassis ${newChassis} is already registered to another account.`
-        );
-      }
-      updatedFields.chassisNumber = newChassis;
+    if (updatedFields.chassisNumber !== undefined && userRole === "user") {
+      updatedFields.chassisNumber = (updatedFields.chassisNumber || DEFAULT_LIVE_CHASSIS).trim().toUpperCase();
     }
 
     if (updatedFields.email && updatedFields.email !== currentUser.email) {
@@ -162,18 +136,69 @@ export function AuthProvider({ children }) {
     return signOut(auth);
   };
 
+const normalizeRole = (role) => {
+  return String(role || "").trim().toLowerCase() === "admin" ? "admin" : "user";
+};
+
+  const syncUserProfile = (profile) => {
+    if (!profile) return;
+    const role = normalizeRole(profile.role);
+    setUserProfile(profile);
+    setUserRole(role);
+  };
+
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       setCurrentUser(user);
       if (user) {
-        const userDocRef = doc(db, "users", user.uid);
-        const docSnap = await getDoc(userDocRef);
-        if (docSnap.exists()) {
-          const data = docSnap.data();
-          setUserProfile(data);
-          setUserRole(data.role || "user");
-        } else {
-          setUserRole("user");
+        try {
+          const userDocRef = doc(db, "users", user.uid);
+          const docSnap = await getDoc(userDocRef);
+          if (docSnap.exists()) {
+            const data = docSnap.data();
+            const role = normalizeRole(data.role);
+            const hydrated =
+              role !== "admin" && !data.chassisNumber
+                ? { ...data, chassisNumber: DEFAULT_LIVE_CHASSIS }
+                : data;
+            setUserProfile(hydrated);
+            setUserRole(role);
+          } else {
+            // Account created directly in Firebase Auth without a Firestore profile doc
+            const fallbackProfile = {
+              uid: user.uid,
+              userId: `OWN-${user.uid.slice(0, 6).toUpperCase()}`,
+              email: user.email || "",
+              fullName: user.displayName || (user.email ? user.email.split("@")[0] : "Vehicle Owner"),
+              phone: "",
+              role: "user",
+              companyName: "Tata Motors",
+              vehicleModel: "Nexon EV",
+              vehicleId: `VEH-${DEFAULT_LIVE_CHASSIS.slice(-6)}`,
+              chassisNumber: DEFAULT_LIVE_CHASSIS,
+              calibration: null,
+              createdAt: Date.now(),
+            };
+            setDoc(userDocRef, fallbackProfile, { merge: true }).catch((e) =>
+              console.warn("Could not auto-create Firestore user profile:", e)
+            );
+            setUserProfile(fallbackProfile);
+            setUserRole("user");
+          }
+        } catch (err) {
+          console.error("Failed to fetch user profile:", err);
+          setUserProfile((prev) => prev || {
+            uid: user.uid,
+            userId: `OWN-${user.uid.slice(0, 6).toUpperCase()}`,
+            email: user.email || "",
+            fullName: user.displayName || (user.email ? user.email.split("@")[0] : "Vehicle Owner"),
+            role: "user",
+            companyName: "Tata Motors",
+            vehicleModel: "Nexon EV",
+            vehicleId: `VEH-${DEFAULT_LIVE_CHASSIS.slice(-6)}`,
+            chassisNumber: DEFAULT_LIVE_CHASSIS,
+          });
+          setUserRole((prev) => prev || "user");
         }
       } else {
         setUserProfile(null);
@@ -194,6 +219,7 @@ export function AuthProvider({ children }) {
       login, 
       logout, 
       updateUserProfileData,
+      syncUserProfile,
       loading 
     }}>
       {!loading && children}

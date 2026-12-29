@@ -81,16 +81,24 @@ class PowertrainDiagnosticEngine:
         return max(0.0, abs(total_accel_g - 1.0))
 
     def normalize_telemetry(self, raw: dict) -> tuple:
-        v = float(raw.get("Voltage", raw.get("bus_voltage", 11.8)))
-        i = float(raw.get("Current", raw.get("current_amps", 0.20)))
-        rpm = float(raw.get("motor_rpm", 220.0))
-        temp = float(raw.get("Temperature", raw.get("motor_temp", 28.5)))
-        amb_temp = float(raw.get("ambient_temp", 25.0))
-        hum = float(raw.get("ambient_humidity", 50.0))
+        def _to_float(val, default: float) -> float:
+            if val is None:
+                return default
+            try:
+                return float(val)
+            except (ValueError, TypeError):
+                return default
 
-        ax = float(raw.get("vibration_x", 0.05))
-        ay = float(raw.get("vibration_y", 0.08))
-        az = float(raw.get("vibration_z", 9.82))
+        v = _to_float(raw.get("Voltage", raw.get("bus_voltage", 11.8)), 11.8)
+        i = _to_float(raw.get("Current", raw.get("current_amps", 0.20)), 0.20)
+        rpm = _to_float(raw.get("motor_rpm", 220.0), 220.0)
+        temp = _to_float(raw.get("Temperature", raw.get("motor_temp", 28.5)), 28.5)
+        amb_temp = _to_float(raw.get("ambient_temp", 25.0), 25.0)
+        hum = _to_float(raw.get("ambient_humidity", 50.0), 50.0)
+
+        ax = _to_float(raw.get("vibration_x", 0.05), 0.05)
+        ay = _to_float(raw.get("vibration_y", 0.08), 0.08)
+        az = _to_float(raw.get("vibration_z", 9.82), 9.82)
         dynamic_vib_g = self.compute_dynamic_vibration(ax, ay, az)
 
         profile = self.select_profile(v, i)

@@ -76,11 +76,15 @@ export default function AdminDashboard({ onBackToHome, onOpenAbout, initialSubVi
       return;
     }
 
+    let cancelled = false;
+    const encodedChassis = encodeURIComponent(inspectedVehicle.chassisNumber.trim().toUpperCase());
+
     const pollLive = async () => {
       try {
-        const res = await fetch(`${API_BASE}/api/state/latest/${inspectedVehicle.chassisNumber}`);
+        const res = await fetch(`${API_BASE}/api/state/latest/${encodedChassis}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        if (data.telemetry) setLiveVehicleTelemetry(data.telemetry);
+        if (!cancelled && data.telemetry) setLiveVehicleTelemetry(data.telemetry);
       } catch (e) {
         console.error("Error polling vehicle telemetry:", e);
       }
@@ -88,7 +92,10 @@ export default function AdminDashboard({ onBackToHome, onOpenAbout, initialSubVi
 
     pollLive();
     const interval = setInterval(pollLive, 2000);
-    return () => clearInterval(interval);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
   }, [inspectedVehicle]);
 
   // Real-time Firestore sync for inspected vehicle
@@ -105,6 +112,9 @@ export default function AdminDashboard({ onBackToHome, onOpenAbout, initialSubVi
       snapshot.forEach((d) => fRecords.push({ id: d.id, ...d.data() }));
       setInspectedFaults(fRecords);
       setLoadingAuditData(false);
+    }, (error) => {
+      console.error("Error listening to fault history:", error);
+      setLoadingAuditData(false);
     });
 
     const logQ = query(
@@ -115,6 +125,8 @@ export default function AdminDashboard({ onBackToHome, onOpenAbout, initialSubVi
       const lRecords = [];
       snapshot.forEach((d) => lRecords.push({ id: d.id, ...d.data() }));
       setInspectedLogs(lRecords);
+    }, (error) => {
+      console.error("Error listening to telemetry logs:", error);
     });
 
     return () => {

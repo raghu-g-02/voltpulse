@@ -91,7 +91,7 @@ export default function EditProfileModal({ isOpen, onClose }) {
     if (!currentUser) return;
     setSaving(true);
 
-    const cleanChassis = chassisNumber.trim().toUpperCase();
+    const cleanChassis = chassisNumber.trim().toUpperCase() || "MAT612089N1A23456";
 
     // Find the latest Admin calibration for this vehicle model
     const matchedModel = allModels.find((m) =>
@@ -106,7 +106,7 @@ export default function EditProfileModal({ isOpen, onClose }) {
       vehicleModel: vehicleModel.trim(),
       vehicleId: vehicleId.trim(),
       chassisNumber: cleanChassis,
-      calibration: matchedModel || null,
+      calibration: matchedModel || userProfile?.calibration || null,
     };
 
     try {
@@ -119,10 +119,10 @@ export default function EditProfileModal({ isOpen, onClose }) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          userId: currentUser.uid,
+          userId: userProfile?.userId || currentUser.uid,
           email: currentUser.email,
           ...updatedProfile,
-          calibration: matchedModel || null,
+          calibration: updatedProfile.calibration,
         }),
       }).catch((err) => console.error("Session rebind error:", err));
 
@@ -189,8 +189,7 @@ export default function EditProfileModal({ isOpen, onClose }) {
               <Cpu className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
               <input
                 type="text"
-                required
-                placeholder="e.g. MAT612089N1A23456"
+                placeholder="Optional (defaults to live device MAT612089N1A23456)"
                 value={chassisNumber}
                 onChange={(e) => handleChassisChange(e.target.value)}
                 className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-mono font-bold text-slate-900"

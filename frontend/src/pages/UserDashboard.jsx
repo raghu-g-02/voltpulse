@@ -74,7 +74,7 @@ export default function UserDashboard({ onBackToHome, onOpenAbout }) {
   }, [userProfile?.chassisNumber, userProfile?.vehicleModel]);
 
   // Read active thresholds set by OEM Admin
-  const appliedThresh = agentResult?.applied_thresholds || {};
+  const appliedThresh = agentResult?.diagnosis?.applied_thresholds || {};
   const activeCal = liveModelCal || userProfile?.calibration || {};
 
   const vMin = appliedThresh.voltage_min ?? activeCal.voltage_min ?? activeCal.voltage_sag_limit ?? 9.8;
@@ -118,10 +118,10 @@ export default function UserDashboard({ onBackToHome, onOpenAbout }) {
   } else if (filterType === "RECOVERIES_ONLY") {
     displayedFaults = displayedFaults.filter((f) => f.eventType === "RECOVERY_NORMAL");
   }
-  displayedFaults.sort((a, b) => sortOrder === "ASC" ? a.timestampRaw - b.timestampRaw : b.timestampRaw - a.timestampRaw);
+  displayedFaults.sort((a, b) => sortOrder === "ASC" ? (a.timestampRaw || 0) - (b.timestampRaw || 0) : (b.timestampRaw || 0) - (a.timestampRaw || 0));
 
   let displayedLogs = [...telemetryLogs];
-  displayedLogs.sort((a, b) => sortOrder === "ASC" ? a.timestampRaw - b.timestampRaw : b.timestampRaw - a.timestampRaw);
+  displayedLogs.sort((a, b) => sortOrder === "ASC" ? (a.timestampRaw || 0) - (b.timestampRaw || 0) : (b.timestampRaw || 0) - (a.timestampRaw || 0));
 
   const exportCSV = () => {
     const chassis = userProfile?.chassisNumber || "MAT612089N1A23456";
@@ -313,9 +313,27 @@ export default function UserDashboard({ onBackToHome, onOpenAbout }) {
               </h2>
               <p className="text-xs text-slate-400">Values outside your model's safe range turn red automatically</p>
             </div>
-            <span className="flex items-center gap-1.5 text-xs text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-full font-bold">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-              <span>{isSimulating ? `Demo Override (${simulationCountdown}s)` : "Live RTDB Stream Active"}</span>
+            <span className={`flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full font-bold ${
+              source && (source.includes("LIVE") || source.includes("SIMULATION") || source.includes("REALTIME"))
+                ? "text-emerald-700 bg-emerald-50"
+                : "text-amber-700 bg-amber-50"
+            }`}>
+              <span className={`w-2 h-2 rounded-full animate-pulse ${
+                source && (source.includes("LIVE") || source.includes("SIMULATION") || source.includes("REALTIME"))
+                  ? "bg-emerald-500"
+                  : "bg-amber-500"
+              }`}></span>
+              <span>
+                {isSimulating
+                  ? `Demo Override (${simulationCountdown}s)`
+                  : source?.includes("RTDB_REALTIME")
+                    ? "Live RTDB Stream Active"
+                    : source?.includes("LIVE")
+                      ? "Live Stream Active"
+                      : source === "DISCONNECTED"
+                        ? "Stream Disconnected"
+                        : "Connecting to Live RTDB..."}
+              </span>
             </span>
           </div>
 
@@ -542,6 +560,12 @@ export default function UserDashboard({ onBackToHome, onOpenAbout }) {
                             <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 inline-flex items-center gap-1">
                               <CheckCircle2 className="w-3 h-3 text-emerald-600" />
                               <span>RECOVERED</span>
+                            </span>
+                          )}
+                          {rec.eventType === "FAULT_TRANSITION" && (
+                            <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 inline-flex items-center gap-1">
+                              <ArrowUpDown className="w-3 h-3 text-indigo-600" />
+                              <span>SHIFTED</span>
                             </span>
                           )}
                         </td>

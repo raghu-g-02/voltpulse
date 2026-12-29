@@ -6,13 +6,14 @@ import {
   sendPasswordResetEmail 
 } from "firebase/auth";
 import { doc, setDoc, getDoc, collection, getDocs } from "firebase/firestore";
-import { ref, set, get } from "firebase/database";
-import { auth, db, rtdb } from "../firebase";
-import { Zap, Mail, Lock, User, Phone, Cpu, Factory, CheckCircle2 } from "lucide-react";
+import { auth, db } from "../firebase";
+import { useAuth } from "../context/AuthContext";
+import { Zap, Mail, Lock, User, Phone, Cpu, Factory, CheckCircle2, ArrowLeft } from "lucide-react";
 
 const API_BASE = (import.meta.env.VITE_API_BASE || "http://localhost:8000").replace(/\/$/, "");
 
-export default function AuthPage({ onLoginSuccess }) {
+export default function AuthPage({ onBackToHome, onLoginSuccess }) {
+  const { syncUserProfile } = useAuth();
   const [isLogin, setIsLogin] = useState(true);
   const [role, setRole] = useState("user");
   const [loading, setLoading] = useState(false);
@@ -63,11 +64,10 @@ export default function AuthPage({ onLoginSuccess }) {
     (m) => (m.manufacturer || "").toLowerCase() === (selectedCompany || "").toLowerCase()
   );
 
-  useEffect(() => {
-    if (filteredModels.length > 0 && !filteredModels.some((m) => m.modelName === vehicleModel)) {
-      setVehicleModel(filteredModels[0].modelName);
-    }
-  }, [selectedCompany, filteredModels]);
+  const effectiveVehicleModel =
+    filteredModels.length > 0 && !filteredModels.some((m) => m.modelName === vehicleModel)
+      ? filteredModels[0].modelName
+      : vehicleModel;
 
   const handleChassisChange = (rawChassis) => {
     const cleanChassis = rawChassis.toUpperCase().trim();
@@ -103,9 +103,13 @@ export default function AuthPage({ onLoginSuccess }) {
         const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
         const userDoc = await getDoc(doc(db, "users", cred.user.uid));
         if (userDoc.exists()) {
-          onLoginSuccess(userDoc.data());
+          const data = userDoc.data();
+          syncUserProfile?.(data);
+          onLoginSuccess?.(data);
         } else {
-          onLoginSuccess({ uid: cred.user.uid, email: cred.user.email, role: "user" });
+          const fallback = { uid: cred.user.uid, email: cred.user.email, role: "user" };
+          syncUserProfile?.(fallback);
+          onLoginSuccess?.(fallback);
         }
       } else {
         const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
@@ -118,8 +122,8 @@ export default function AuthPage({ onLoginSuccess }) {
           (m) => Array.isArray(m.assignedChassis) &&
                  m.assignedChassis.some((c) => String(c).trim().toUpperCase() === cleanChassis)
         ) || allModels.find(
-          (m) => m.modelName === vehicleModel && (m.manufacturer || "").toLowerCase() === selectedCompany.toLowerCase()
-        ) || allModels.find((m) => m.modelName === vehicleModel) || allModels[0];
+          (m) => m.modelName === effectiveVehicleModel && (m.manufacturer || "").toLowerCase() === selectedCompany.toLowerCase()
+        ) || allModels.find((m) => m.modelName === effectiveVehicleModel) || allModels[0];
 
         const calibrationPayload = matchedModel ? {
           modelName: matchedModel.modelName || "Nexon EV",
@@ -141,8 +145,10 @@ export default function AuthPage({ onLoginSuccess }) {
           vibration_limit: parseFloat(matchedModel.vibration_max ?? matchedModel.vibration_limit ?? 2.2),
         } : null;
 
+        const generatedPrefix = role === "admin" ? "MFG" : "OWN";
         const profileData = {
           uid,
+          userId: `${generatedPrefix}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`,
           email: email.trim(),
           fullName: fullName.trim(),
           phone: phone.trim(),
@@ -155,36 +161,23 @@ export default function AuthPage({ onLoginSuccess }) {
           profileData.adminRole = "OEM Engineer / Admin";
         } else {
           profileData.companyName = matchedModel?.manufacturer || selectedCompany || "Tata Motors";
-          profileData.vehicleModel = matchedModel?.modelName || vehicleModel || "Nexon EV";
+          profileData.vehicleModel = matchedModel?.modelName || effectiveVehicleModel || "Nexon EV";
           profileData.vehicleId = vehicleId.trim() || `VEH-${cleanChassis.slice(-6) || "EV01"}`;
           profileData.chassisNumber = cleanChassis;
           profileData.calibration = calibrationPayload;
+        }
 
-          // PROVISION AT THE EXACT PATH EXPECTED BY ESP32: /vehicles/{chassis}/live
-          const chassisRtdbRef = ref(rtdb, `vehicles/${cleanChassis}/live`);
-          const rtdbSnap = await get(chassisRtdbRef);
-          if (!rtdbSnap.exists()) {
-            await set(chassisRtdbRef, {
-              chassis: cleanChassis,
-              Voltage: parseFloat(calibrationPayload?.voltage_nominal ?? 11.8),
-              Current: parseFloat(calibrationPayload?.current_nominal ?? 0.20),
-              Temperature: parseFloat(calibrationPayload?.temp_nominal ?? 28.0),
-              motor_rpm: Math.round((calibrationPayload?.rpm_max ?? 260) * 0.85),
-              ambient_temp: 26.4,
-              ambient_humidity: 52.0,
-              vibration_x: 0.05,
-              vibration_y: 0.08,
-              vibration_z: 9.81,
-              timestamp: Date.now()
-            });
-          }
+        // Write Firestore profile immediately to avoid auth-state race condition
+        await setDoc(doc(db, "users", uid), profileData);
+        syncUserProfile?.(profileData);
 
-          // Pre-bind session to backend engine
+        if (role !== "admin") {
+          // Bind session to backend engine (no chassis restriction — all accounts receive live RTDB stream)
           await fetch(`${API_BASE}/api/session/bind`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              userId: uid,
+              userId: profileData.userId,
               vehicleId: profileData.vehicleId,
               vehicleModel: profileData.vehicleModel,
               companyName: profileData.companyName,
@@ -196,8 +189,7 @@ export default function AuthPage({ onLoginSuccess }) {
           }).catch((err) => console.error("Initial session bind error:", err));
         }
 
-        await setDoc(doc(db, "users", uid), profileData);
-        onLoginSuccess(profileData);
+        onLoginSuccess?.(profileData);
       }
     } catch (err) {
       console.error("Authentication error:", err);
@@ -223,6 +215,16 @@ export default function AuthPage({ onLoginSuccess }) {
   return (
     <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4 font-sans text-slate-800">
       <div className="max-w-md w-full bg-white border border-slate-200 rounded-3xl p-8 shadow-sm space-y-6">
+        {onBackToHome && (
+          <button
+            type="button"
+            onClick={onBackToHome}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-cyan-700 transition"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Back to Home</span>
+          </button>
+        )}
         <div className="text-center space-y-1">
           <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-cyan-50 border border-cyan-100 text-cyan-600 mb-2">
             <Zap className="w-6 h-6" />
@@ -322,8 +324,7 @@ export default function AuthPage({ onLoginSuccess }) {
                       <Cpu className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
                       <input
                         type="text"
-                        required
-                        placeholder="e.g. MAT612089N1A23456"
+                        placeholder="Optional (defaults to live device MAT612089N1A23456)"
                         value={chassisNumber}
                         onChange={(e) => handleChassisChange(e.target.value)}
                         className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 font-mono font-bold focus:bg-white focus:outline-none focus:border-cyan-500"
@@ -360,7 +361,7 @@ export default function AuthPage({ onLoginSuccess }) {
                         Vehicle Model
                       </label>
                       <select
-                        value={vehicleModel}
+                        value={effectiveVehicleModel}
                         onChange={(e) => setVehicleModel(e.target.value)}
                         className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-cyan-800 focus:bg-white focus:outline-none focus:border-cyan-500"
                       >
